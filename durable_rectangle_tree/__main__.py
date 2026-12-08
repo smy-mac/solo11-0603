@@ -76,7 +76,13 @@ def dispatch(index, views, request):
             views[result['view']] = expires
             return result
         return index.status() if method == 'status' else index.compact()
-    if method == 'apply' and request.keys() == {'cmd', 'expected_version', 'operations'}:
+    if method == 'apply' and (request.keys() == {'cmd', 'expected_version', 'operations'} or
+                              request.keys() == {'cmd', 'expected_version', 'operations', 'request_id'}):
+        if 'request_id' in request:
+            if type(request['request_id']) is not str:
+                raise IndexErrorBase('request_id must be a printable ASCII string', 'input')
+            return index.apply(request['expected_version'], request['operations'],
+                               request_id=request['request_id'])
         return index.apply(request['expected_version'], request['operations'])
     fields = {'cmd', 'view', 'window'} if method == 'intersect' else {'cmd', 'view'}
     if method in ('intersect', 'close_view') and request.keys() == fields:

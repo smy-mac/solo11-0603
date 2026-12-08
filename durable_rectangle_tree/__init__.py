@@ -2,12 +2,15 @@
 from collections import Counter
 from contextlib import contextmanager
 import fcntl
+import hashlib
+import json
 import os
 import secrets
 import threading
 import time
 
-from ._disk import Disk, FRAME_SIZE, Root, TOTAL, WRITE_LIMIT
+from ._disk import (Disk, FRAME_SIZE, REQUEST_KEEP, REQUEST_LIMIT, REQUEST_NAME,
+                    REQUEST_RECORD_SIZE, RequestRecord, Root, TOTAL, WRITE_LIMIT)
 from ._tree import Corruption, Edit, IndexErrorBase, MAX_OBJECTS, PAGE, layout, overlaps, rectangle
 
 __all__ = ['Index', 'IndexErrorBase', 'Corruption']
@@ -17,6 +20,32 @@ def _barrier(name):
     # Private instrumentation seam for deterministic process tests.
     pass
 
+
+def _request_id(value):
+    """Validate the 1 to 64 byte printable-ASCII request identifier."""
+    if isinstance(value, str):
+        try:
+            raw = value.encode('ascii')
+        except UnicodeEncodeError as exc:
+            raise IndexErrorBase('request_id must be 1 to 64 printable ASCII bytes', 'input') from exc
+    elif type(value) is bytes:
+        raw = value
+    else:
+        raise IndexErrorBase('request_id must be a printable ASCII string')
+    if not 1 <= len(raw) <= REQUEST_LIMIT or any(not 0x20 <= byte <= 0x7e for byte in raw):
+        raise IndexErrorBase('request_id must be 1 to 64 printable ASCII bytes', 'input')
+    return raw
+
+
+def _operations_digest(operations):
+    """Canonical fingerprint: field order and JSON whitespace never matter,
+    while the ordered list of operations does."""
+    try:
+        canonical = json.dumps(operations, sort_keys=True, separators=(',', ':'),
+                               allow_nan=False).encode('utf-8')
+    except (TypeError, ValueError) as exc:
+        raise IndexErrorBase('operations contain values that cannot be identified', 'input') from exc
+    return hashlib.sha256(canonical).digest()
 
 class Index:
     def __init__(self, directory):
@@ -29,12 +58,15 @@ class Index:
                 fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise IndexErrorBase('directory already open', 'busy') from exc
-            self._root, self._objects = self._disk.recover()
+            self._root, self._objects, request_records = self._disk.recover()
         except BaseException:
             if self._lock_fd is not None:
                 os.close(self._lock_fd)
             os.close(self._disk.dir_fd)
             raise
+        # Keyed by (expected version, request id); independent of connections.
+        self._requests = {(record.expected_version, record.request_id): record
+                          for record in request_records}
         self._state = threading.Condition()
         self._write = threading.Lock()
         self._write_slots = threading.BoundedSemaphore(2)
@@ -199,15 +231,38 @@ class Index:
                 self._write_slots.release()
                 self._state.notify_all()
 
-    def _commit(self, root, previous, pages, checkpoint, objects, edit=None):
+    def _commit(self, root, previous, pages, checkpoint, objects, edit=None, request=None):
+        extra_files = 0
+        if request is not None:
+            with self._state:
+                if REQUEST_NAME not in self._disk.files():
+                    extra_files = 1
         with self._state:
-            self._disk.preflight(len(pages) * PAGE + FRAME_SIZE, 2 if checkpoint else 0,
+            self._disk.preflight(len(pages) * PAGE + FRAME_SIZE +
+                                 (REQUEST_RECORD_SIZE if request is not None else 0),
+                                 2 if checkpoint else extra_files,
                                  TOTAL if checkpoint else WRITE_LIMIT)
         phase = 'compact' if checkpoint else 'apply'
         preparation_error = None
         try:
             try:
                 self._disk.prepare(root, previous, pages, checkpoint, _barrier)
+                if request is not None:
+                    # Fsync the identified outcome before ROOT publication, so a
+                    # replay after any kill either finds the result or replays once.
+                    with self._state:
+                        kept, pruned = self._retained_requests(root.version)
+                        record = RequestRecord(request[0], root.version, root.generation,
+                                               request[1], request[2])
+                        if pruned:
+                            # An older record left the 48-version window: rewrite
+                            # the log atomically instead of letting it grow.
+                            self._disk.rewrite_requests([*kept, record])
+                        else:
+                            self._disk.append_request(record)
+                        # Commit the in-memory index only after the durable write.
+                        self._requests = {(entry.expected_version, entry.request_id): entry
+                                          for entry in (*kept, record)}
             except OSError as exc:
                 if checkpoint:
                     # The authoritative root was untouched. Remove any newly
@@ -239,14 +294,50 @@ class Index:
                 self._metrics['condensed'] += edit.condensed
         return {'version': root.version, 'generation': root.generation}
 
-    def apply(self, expected_version, operations):
+    def _retained_requests(self, new_version):
+        """Pure calculation of the records in the most recent 48-version window and
+        whether any record leaves it; engine state is updated only after the
+        durable write succeeds."""
+        ordered = sorted(self._requests.values(), key=lambda record: record.version)
+        floor = new_version - REQUEST_KEEP
+        pruned = any(record.version <= floor for record in ordered)
+        return [record for record in ordered if record.version > floor], pruned
+
+    def _replay(self, expected_version, request_id, digest):
+        """Return a previously committed outcome without taking the write lock,
+        so a replay is served while another mutation is paused mid-publication."""
+        with self._state:
+            self._ready()
+            record = self._requests.get((expected_version, request_id))
+            if record is None:
+                return None
+            if record.digest != digest:
+                # Same identifier and expected version, different ordered batch.
+                raise IndexErrorBase('request identifier was committed with different operations',
+                                     'conflict')
+            return {'version': record.version, 'generation': record.generation}
+
+    def apply(self, expected_version, operations, request_id=None):
         if type(expected_version) is not int or not 0 <= expected_version < 1 << 64:
             raise IndexErrorBase('invalid expected version')
         if type(operations) not in (list, tuple) or not 1 <= len(operations) <= 32:
             raise IndexErrorBase('expected 1 to 32 operations')
+        identified = request_id is not None
+        if identified:
+            request_id = _request_id(request_id)
+            digest = _operations_digest(operations)
+            replay = self._replay(expected_version, request_id, digest)
+            if replay is not None:
+                return replay
         with self._mutation():
             previous = self._root
             if expected_version != previous.version:
+                if identified:
+                    # A stale identified batch may still be a replay of an
+                    # earlier durable outcome; check before declaring conflict.
+                    replay = self._replay(expected_version, request_id, digest)
+                    if replay is not None:
+                        return replay
                 raise IndexErrorBase('logical version has changed', 'conflict')
             if previous.version == (1 << 64) - 1:
                 raise IndexErrorBase('version space exhausted', 'capacity')
@@ -278,7 +369,8 @@ class Index:
                 page, pages = layout(ref, previous.pages + 1)
             root = Root(previous.generation, previous.version + 1, page, previous.pages + len(pages),
                         previous.wal + FRAME_SIZE, len(objects), height)
-            return self._commit(root, previous, pages, False, objects, edit)
+            request = (expected_version, request_id, digest) if identified else None
+            return self._commit(root, previous, pages, False, objects, edit, request)
 
     def compact(self):
         with self._mutation():

@@ -14,7 +14,15 @@ MAX_FILES = 64
 ROOT = struct.Struct('<4s7Q')
 FRAME = struct.Struct('<4s7Q')
 FRAME_SIZE = FRAME.size + 4
+# Idempotency records: one fixed-length, checksummed line per identified commit.
+REQUEST_NAME = 'requests'
+REQUEST_PENDING = 'requests.pending'
+REQUEST_KEEP = 48
+REQUEST_LIMIT = 64
+REQUEST_RECORD = struct.Struct('<QQQ64s32s')
+REQUEST_RECORD_SIZE = REQUEST_RECORD.size + 4
 MANAGED = re.compile(r'(?:pages|wal)\.[1-9][0-9]{0,19}\Z')
+SPECIAL = frozenset(('ROOT', 'ROOT.pending', 'LOCK', REQUEST_NAME, REQUEST_PENDING))
 
 
 @dataclass(frozen=True)
@@ -30,6 +38,30 @@ class Root:
     def encode(self):
         return seal(ROOT.pack(b'DRR1', self.generation, self.version, self.page,
                               self.pages, self.wal, self.count, self.height))
+
+
+@dataclass(frozen=True)
+class RequestRecord:
+    """Durable idempotency outcome, scoped to one directory and expected version."""
+    expected_version: int
+    version: int
+    generation: int
+    request_id: bytes
+    digest: bytes
+
+    def encode(self):
+        return seal(REQUEST_RECORD.pack(self.expected_version, self.version, self.generation,
+                                        self.request_id, self.digest))
+
+    @staticmethod
+    def decode(raw):
+        label = 'requests record'
+        data = unseal(raw, REQUEST_RECORD_SIZE, label)
+        expected, version, generation, request_id, digest = REQUEST_RECORD.unpack(data)
+        request_id = request_id.rstrip(b'\0')
+        if not request_id:
+            raise Corruption(f'{label}: empty request identifier')
+        return RequestRecord(expected, version, generation, request_id, digest)
 
 
 def write_all(fd, data):
@@ -54,7 +86,7 @@ class Disk:
         result = {}
         with os.scandir(self.directory) as entries:
             for entry in entries:
-                if entry.name in ('ROOT', 'ROOT.pending', 'LOCK') or MANAGED.fullmatch(entry.name):
+                if entry.name in SPECIAL or MANAGED.fullmatch(entry.name):
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except FileNotFoundError:
@@ -86,6 +118,61 @@ class Disk:
         os.replace(self.directory / 'ROOT.pending', self.directory / 'ROOT')
         os.fsync(self.dir_fd)
 
+    def append_request(self, record):
+        """Durably append an identified outcome before the matching ROOT is published."""
+        with (self.directory / REQUEST_NAME).open('ab', buffering=0) as f:
+            write_all(f.fileno(), record.encode())
+            os.fsync(f.fileno())
+
+    def rewrite_requests(self, records):
+        """Atomically replace the request log; used to bound the retained history."""
+        pending = self.directory / REQUEST_PENDING
+        with pending.open('wb', buffering=0) as f:
+            for record in records:
+                write_all(f.fileno(), record.encode())
+            os.fsync(f.fileno())
+        os.replace(pending, self.directory / REQUEST_NAME)
+        os.fsync(self.dir_fd)
+
+    def load_requests(self, root_version):
+        """Recover identified outcomes. A record is trustworthy when its result
+        version is part of the authoritative logical history (at most root_version).
+        Records above the root version belong to a commit whose ROOT publication did
+        not survive (including the tail of an append or a whole rewritten log) and
+        are dropped wherever they appear, so the batch can be replayed once. Among
+        the retained records, versions must be strictly increasing with each
+        expected version equal to the previous result version. The retained window
+        always covers the most recent REQUEST_KEEP committed logical versions."""
+        path = self.directory / REQUEST_NAME
+        pending = self.directory / REQUEST_PENDING
+        if pending.exists():
+            pending.unlink()
+            os.fsync(self.dir_fd)
+        if not path.exists():
+            return []
+        raw = path.read_bytes()
+        usable = len(raw) - len(raw) % REQUEST_RECORD_SIZE
+        records = []
+        dropped = len(raw) != usable
+        last_version = None
+        for offset in range(0, usable, REQUEST_RECORD_SIZE):
+            record = RequestRecord.decode(raw[offset:offset + REQUEST_RECORD_SIZE])
+            if record.version > root_version:
+                # Outcome of a commit killed before its ROOT was published. The
+                # fsync ordering guarantees every record at or below the root
+                # version is authoritative; this one is discarded and replayed.
+                dropped = True
+                continue
+            if (record.expected_version != record.version - 1 or
+                    (last_version is not None and record.version <= last_version)):
+                raise Corruption(f'requests record at {offset}: invalid outcome history')
+            records.append(record)
+            last_version = record.version
+        retained = records[-REQUEST_KEEP:]
+        if dropped or len(retained) != len(records):
+            self.rewrite_requests(retained)
+        return retained
+
     def prepare(self, root, previous, pages, checkpoint, barrier):
         frame = seal(FRAME.pack(b'DRC1' if checkpoint else b'DRW1', root.generation,
                                 previous.version, root.version, previous.page, root.page,
@@ -106,14 +193,20 @@ class Disk:
 
     def recover(self):
         files = self.files()
+        if (self.directory / REQUEST_PENDING).exists():
+            (self.directory / REQUEST_PENDING).unlink()
+            os.fsync(self.dir_fd)
         if 'ROOT' not in files:
-            if files.keys() - {'LOCK'}:
+            if files.keys() - {'LOCK', REQUEST_NAME}:
                 raise Corruption('ROOT missing with managed data present')
             empty = Root(1, 0, 0, 0, 0, 0, 0)
             root = Root(1, 0, 0, 0, FRAME_SIZE, 0, 0)
             self.prepare(root, empty, [], True, lambda _: None)
             self.publish(root)
-            return root, {}
+            if REQUEST_NAME in files:
+                (self.directory / REQUEST_NAME).unlink()
+                os.fsync(self.dir_fd)
+            return root, {}, []
         with (self.directory / 'ROOT').open('rb') as f:
             magic, *fields = ROOT.unpack(unseal(f.read(ROOT.size + 5), ROOT.size + 4, 'ROOT'))
         root = Root(*fields)
@@ -134,8 +227,10 @@ class Disk:
                 with (self.directory / name).open('r+b') as f:
                     f.truncate(end)
                     os.fsync(f.fileno())
-        self.remove(files.keys() - boundaries.keys() - {'ROOT', 'LOCK'})
-        return root, objects
+        self.remove(files.keys() - boundaries.keys() -
+                    {'ROOT', 'LOCK', REQUEST_NAME, REQUEST_PENDING})
+        requests = self.load_requests(root.version)
+        return root, objects, requests
 
     def validate_chain(self, wal, fd, root):
         last_version = last_page = last_end = 0
@@ -191,5 +286,9 @@ class Disk:
     def remove(self, names):
         if names:
             for name in sorted(names):
-                (self.directory / name).unlink()
+                try:
+                    (self.directory / name).unlink()
+                except FileNotFoundError:
+                    # Another recovery or reclamation path removed it first.
+                    continue
             os.fsync(self.dir_fd)
