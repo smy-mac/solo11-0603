@@ -32,6 +32,8 @@ TEST_CASES = {
     'test_query_in_flight_across_update_and_compaction': 'actual page read overlaps writers and physical publication',
     'test_five_sigkill_boundaries': 'five SIGKILL and restart boundaries, including truncation and resumed commits',
     'test_corruption_refuses_startup_and_preserves_files': 'committed corruption refuses startup and preserves files',
+    'test_batch_undo_rules_and_persistence': 'batch undo window, touch invalidation, atomic rejection, restore semantics and reopen/compaction persistence',
+    'test_batch_undo_service_crash_boundaries': 'batch undo SIGKILL at the before-root and after-root durability boundaries with reopen',
 }
 
 
@@ -88,6 +90,44 @@ def run_tests(work, report):
     require(result['exit'] == 0 and all(check['passed'] for check in report['checks']), 'test suite failed')
 
 
+def run_undo_regression(work, report):
+    """Run the executable batch-undo regression and merge its report."""
+    command = [PYTHON, '-B', str(ROOT / 'tools' / 'verify_undo.py')]
+    result = report['undo_regression'] = {'command': command}
+    stdout, stderr = work / 'undo.stdout', work / 'undo.stderr'
+    with stdout.open('wb') as out, stderr.open('wb') as err:
+        undo = subprocess.Popen(command, cwd=ROOT, stdout=out, stderr=err, start_new_session=True)
+        try:
+            result['exit'] = undo.wait(timeout=480)
+        except BaseException:
+            try:
+                os.killpg(undo.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            result['exit'] = undo.wait(timeout=10)
+            raise
+        finally:
+            result['stdout'] = stdout.read_text()
+            result['stderr'] = stderr.read_text()
+            result['stdout_sha256'] = hashlib.sha256(stdout.read_bytes()).hexdigest()
+            result['stderr_sha256'] = hashlib.sha256(stderr.read_bytes()).hexdigest()
+    undo_report = None
+    for line in result['stdout'].splitlines():
+        try:
+            candidate = json.loads(line)
+        except ValueError:
+            continue
+        if candidate.get('kind') == 'systems-undo-regression-v1':
+            undo_report = candidate
+    require(undo_report is not None, 'undo regression did not emit a report')
+    result['report'] = undo_report
+    for check in undo_report.get('checks', []):
+        report['checks'].append({'name': '[undo] ' + check['name'], 'passed': check['passed']})
+    require(result['exit'] == 0 and undo_report.get('exit') == 0
+            and undo_report.get('checks_summary', {}).get('failed') == 0,
+            f'undo regression failed: {result["stderr"][-2000:]}')
+
+
 def alarm(*_):
     raise TimeoutError('baseline ten-minute deadline exceeded')
 
@@ -121,9 +161,11 @@ def main():
             run_tests(work, report)
             for i in range(4):
                 report['rounds'].append({'warmup': i == 0, **round_run(work / f'round-{i}', data)})
+            run_undo_regression(work, report)
         report['checks'].extend([
             {'name': 'staged independent writer and two snapshot readers match the flat oracle', 'passed': True},
             {'name': 'three physical compactions per round preserve pinned state and reclaim old generation files', 'passed': True},
+            {'name': 'batch undo seed scenario, online three-client ordering and two crash boundaries all pass', 'passed': True},
         ])
         measured = report['rounds'][1:]
         measurements = [

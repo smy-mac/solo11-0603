@@ -8,9 +8,11 @@ import threading
 import time
 
 from ._disk import Disk, FRAME_SIZE, Root, TOTAL, WRITE_LIMIT
+from ._history import (KIND_EDIT, KIND_UNDO, UNDO_WINDOW, BatchRecord,
+                       HistoryLog, UndoRejected)
 from ._tree import Corruption, Edit, IndexErrorBase, MAX_OBJECTS, PAGE, layout, overlaps, rectangle
 
-__all__ = ['Index', 'IndexErrorBase', 'Corruption']
+__all__ = ['Index', 'IndexErrorBase', 'Corruption', 'UndoRejected', 'UNDO_WINDOW']
 
 
 def _barrier(name):
@@ -30,6 +32,8 @@ class Index:
             except BlockingIOError as exc:
                 raise IndexErrorBase('directory already open', 'busy') from exc
             self._root, self._objects = self._disk.recover()
+            self._history = HistoryLog(self._disk.directory)
+            self._batches, self._touches = self._history.recover(self._root.version)
         except BaseException:
             if self._lock_fd is not None:
                 os.close(self._lock_fd)
@@ -199,11 +203,16 @@ class Index:
                 self._write_slots.release()
                 self._state.notify_all()
 
-    def _commit(self, root, previous, pages, checkpoint, objects, edit=None):
+    def _commit(self, root, previous, pages, checkpoint, objects, edit=None, batch=None):
         with self._state:
             self._disk.preflight(len(pages) * PAGE + FRAME_SIZE, 2 if checkpoint else 0,
                                  TOTAL if checkpoint else WRITE_LIMIT)
-        phase = 'compact' if checkpoint else 'apply'
+        if checkpoint:
+            phase = 'compact'
+        elif batch is not None and batch.kind == KIND_UNDO:
+            phase = 'undo'
+        else:
+            phase = 'apply'
         preparation_error = None
         try:
             try:
@@ -218,6 +227,10 @@ class Index:
                 else:
                     raise
             if preparation_error is None:
+                if batch is not None:
+                    # The journal record is durable before ROOT publication;
+                    # recovery reconciles it against the authoritative version.
+                    self._history.append(batch)
                 _barrier(phase + '_before_root')
                 self._disk.publish(root)
                 _barrier(phase + '_after_root')
@@ -237,6 +250,12 @@ class Index:
                 self._objects = objects
                 self._metrics['splits'] += edit.splits
                 self._metrics['condensed'] += edit.condensed
+                if batch is not None:
+                    self._batches[batch.version] = batch
+                    for key in batch.ids:
+                        self._touches.setdefault(key, []).append(batch.version)
+                    if batch.kind == KIND_UNDO:
+                        self._metrics['undos'] += 1
         return {'version': root.version, 'generation': root.generation}
 
     def apply(self, expected_version, operations):
@@ -250,12 +269,15 @@ class Index:
                 raise IndexErrorBase('logical version has changed', 'conflict')
             if previous.version == (1 << 64) - 1:
                 raise IndexErrorBase('version space exhausted', 'capacity')
-            objects = self._objects.copy()
+            before_objects = self._objects
+            objects = before_objects.copy()
             planned = []
+            touched = set()
             for op in operations:
                 if type(op) is not dict or type(op.get('id')) is not int or not 0 <= op['id'] < 1 << 63:
                     raise IndexErrorBase('invalid operation or ID')
                 key = op['id']
+                touched.add(key)
                 if op.get('op') == 'insert' and op.keys() == {'op', 'id', 'rect'}:
                     if key in objects:
                         raise IndexErrorBase('insert ID already exists')
@@ -269,6 +291,9 @@ class Index:
                     planned.append(('delete', (key, objects.pop(key))))
                 else:
                     raise IndexErrorBase('invalid operation fields')
+            batch = BatchRecord(
+                version=previous.version + 1, kind=KIND_EDIT, target_version=0,
+                entries=tuple((key, before_objects.get(key)) for key in sorted(touched)))
             with self._disk.path('pages', previous.generation).open('rb') as f:
                 edit = Edit(lambda page: self._disk.read(f.fileno(), page, previous.pages))
                 ref = previous.page
@@ -278,7 +303,157 @@ class Index:
                 page, pages = layout(ref, previous.pages + 1)
             root = Root(previous.generation, previous.version + 1, page, previous.pages + len(pages),
                         previous.wal + FRAME_SIZE, len(objects), height)
-            return self._commit(root, previous, pages, False, objects, edit)
+            return self._commit(root, previous, pages, False, objects, edit, batch=batch)
+
+    def _blockers(self, record, current_version):
+        """Later committed versions (> target) that touched any target ID."""
+        blocked = {}
+        for key in record.ids:
+            later = [version for version in self._touches.get(key, ())
+                     if record.version < version <= current_version]
+            if later:
+                blocked[key] = later
+        return blocked
+
+    def undo_batch(self, expected_version, target_version):
+        """Undo the ordinary edit batch that produced ``target_version``.
+
+        The request must carry the caller's current ``expected_version``.
+        Only the last :data:`UNDO_WINDOW` logical versions are eligible, the
+        target must be a recorded ``edit`` batch, and none of its IDs may
+        have been touched by any later committed edit or undo.  On success
+        every target ID is restored to its pre-batch state in one logical
+        version increment; all other IDs keep their current state.
+        """
+        if type(expected_version) is not int or not 0 <= expected_version < 1 << 64:
+            raise IndexErrorBase('invalid expected version')
+        if type(target_version) is not int or not 1 <= target_version < 1 << 64:
+            raise IndexErrorBase('invalid undo target version')
+        with self._mutation():
+            previous = self._root
+            current = previous.version
+            if expected_version != current:
+                raise UndoRejected('logical version has changed', reason='stale_expected')
+            if current == (1 << 64) - 1:
+                raise IndexErrorBase('version space exhausted', 'capacity')
+            lowest = max(1, current - UNDO_WINDOW + 1)
+            if not lowest <= target_version <= current:
+                raise UndoRejected(
+                    f'undo target version {target_version} is outside the last '
+                    f'{UNDO_WINDOW} logical versions (window starts at {lowest})',
+                    reason='out_of_window')
+            target = self._batches.get(target_version)
+            if target is None:
+                raise UndoRejected(
+                    'target batch has no durable undo record; it was not committed '
+                    'by an undo-aware engine', reason='unknown_target')
+            if target.kind != KIND_EDIT:
+                raise UndoRejected('only a successful ordinary edit batch can be undone',
+                                    reason='not_edit_batch')
+            blockers = self._blockers(target, current)
+            if blockers:
+                blocked_versions = sorted({version for later in blockers.values() for version in later})
+                raise UndoRejected(
+                    'a target ID was touched by a later committed edit or undo; '
+                    'refusing to undo the whole batch',
+                    reason='id_touched', blocked_by=blocked_versions)
+
+            objects = self._objects.copy()
+            actions = []
+            for key, before in target.entries:
+                now = objects.get(key)
+                if before is None:
+                    if key in objects:
+                        # The target inserted (or left present) this ID; restore absence.
+                        actions.append(('delete', (key, now)))
+                        objects.pop(key)
+                else:
+                    before_rect = rectangle(before)
+                    if key not in objects:
+                        # The target deleted this ID; restore its old rectangle.
+                        actions.append(('insert', (key, before_rect)))
+                        objects[key] = before_rect
+                    elif now != before_rect:
+                        # The target moved this ID (possibly repeatedly in-batch);
+                        # move it back to the state before the whole batch.
+                        actions.append(('delete', (key, now)))
+                        actions.append(('insert', (key, before_rect)))
+                        objects[key] = before_rect
+
+            with self._disk.path('pages', previous.generation).open('rb') as f:
+                read = lambda page: self._disk.read(f.fileno(), page, previous.pages)
+                edit = Edit(read)
+                ref = previous.page
+                if actions:
+                    for action, item in actions:
+                        ref = edit.insert(ref, item) if action == 'insert' else edit.delete(ref, item)
+                    height = edit.node(ref).level + 1 if ref else 0
+                    page, pages = layout(ref, previous.pages + 1)
+                else:
+                    # Degenerate target whose net effect was identity: rewrite the
+                    # whole tree into fresh appended pages so the WAL frame advances
+                    # its committed page range like every other mutation.
+                    page, pages = layout(previous.page, previous.pages + 1, read)
+                    height = self._root.height
+            new_version = current + 1
+            root = Root(previous.generation, new_version, page,
+                        previous.pages + len(pages), previous.wal + FRAME_SIZE,
+                        len(objects), height)
+            undo_record = BatchRecord(
+                version=new_version, kind=KIND_UNDO, target_version=target_version,
+                entries=tuple((key, self._objects.get(key)) for key in target.ids))
+            committed = self._commit(root, previous, pages, False, objects, edit, batch=undo_record)
+            committed['target_version'] = target_version
+            committed['ids'] = list(target.ids)
+            return committed
+
+    # Short alias for the same batch-undo operation.
+    def undo(self, expected_version, target_version):
+        return self.undo_batch(expected_version, target_version)
+
+    def undo_window(self):
+        """Snapshot of the eligible undo window and each batch's verdict."""
+        with self._state:
+            self._ready()
+            self._expire()
+            current = self._root.version
+            batches = dict(self._batches)
+            touches = {key: list(versions) for key, versions in self._touches.items()}
+            lowest = max(1, current - UNDO_WINDOW + 1)
+            entries = []
+            for version in range(lowest, current + 1):
+                record = batches.get(version)
+                if record is None:
+                    entries.append({'version': version, 'kind': 'unknown',
+                                    'target_version': None, 'ids': [],
+                                    'undoable': False, 'reason': 'no_record',
+                                    'blocked_by': []})
+                    continue
+                if record.kind == KIND_UNDO:
+                    entries.append({'version': version, 'kind': 'undo',
+                                    'target_version': record.target_version,
+                                    'ids': list(record.ids), 'undoable': False,
+                                    'reason': 'undo_batch', 'blocked_by': []})
+                    continue
+                blocked = {}
+                for key in record.ids:
+                    later = [v for v in touches.get(key, ())
+                             if record.version < v <= current]
+                    if later:
+                        blocked[key] = later
+                if blocked:
+                    blocked_versions = sorted({v for later in blocked.values() for v in later})
+                    entries.append({'version': version, 'kind': 'edit',
+                                    'target_version': None, 'ids': list(record.ids),
+                                    'undoable': False, 'reason': 'id_touched',
+                                    'blocked_by': blocked_versions,
+                                    'blocked_ids': {str(k): vs for k, vs in blocked.items()}})
+                else:
+                    entries.append({'version': version, 'kind': 'edit',
+                                    'target_version': None, 'ids': list(record.ids),
+                                    'undoable': True, 'reason': None, 'blocked_by': []})
+            return {'version': current, 'window_size': UNDO_WINDOW, 'lower': lowest,
+                    'enabled': True, 'records': len(batches), 'entries': entries}
 
     def compact(self):
         with self._mutation():
@@ -302,4 +477,5 @@ class Index:
             return dict(version=root.version, generation=root.generation, height=root.height,
                         objects=root.count, occupied_bytes=sum(sizes.values()), views=len(self._views),
                         pending_reclaim_bytes=pending, root_page=root.page, committed_pages=root.pages,
-                        committed_wal_bytes=root.wal, **self._metrics)
+                        committed_wal_bytes=root.wal, undo_window_size=UNDO_WINDOW,
+                        undo_records=len(self._batches), **self._metrics)

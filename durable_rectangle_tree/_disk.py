@@ -15,6 +15,8 @@ ROOT = struct.Struct('<4s7Q')
 FRAME = struct.Struct('<4s7Q')
 FRAME_SIZE = FRAME.size + 4
 MANAGED = re.compile(r'(?:pages|wal)\.[1-9][0-9]{0,19}\Z')
+# Per-batch undo journal (see _history.py); independent of tree generations.
+HISTORY_NAME = 'history'
 
 
 @dataclass(frozen=True)
@@ -54,7 +56,7 @@ class Disk:
         result = {}
         with os.scandir(self.directory) as entries:
             for entry in entries:
-                if entry.name in ('ROOT', 'ROOT.pending', 'LOCK') or MANAGED.fullmatch(entry.name):
+                if entry.name in ('ROOT', 'ROOT.pending', 'LOCK', HISTORY_NAME) or MANAGED.fullmatch(entry.name):
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except FileNotFoundError:
@@ -134,7 +136,7 @@ class Disk:
                 with (self.directory / name).open('r+b') as f:
                     f.truncate(end)
                     os.fsync(f.fileno())
-        self.remove(files.keys() - boundaries.keys() - {'ROOT', 'LOCK'})
+        self.remove(files.keys() - boundaries.keys() - {'ROOT', 'LOCK', HISTORY_NAME})
         return root, objects
 
     def validate_chain(self, wal, fd, root):

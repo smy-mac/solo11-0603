@@ -78,6 +78,18 @@ def dispatch(index, views, request):
         return index.status() if method == 'status' else index.compact()
     if method == 'apply' and request.keys() == {'cmd', 'expected_version', 'operations'}:
         return index.apply(request['expected_version'], request['operations'])
+    if method in ('undo_batch', 'undo'):
+        allowed = {'cmd', 'expected_version', 'target_version', 'target', 'version'}
+        if request.keys() - allowed or 'expected_version' not in request:
+            raise IndexErrorBase('invalid undo request fields')
+        target = request.get('target_version')
+        if target is None:
+            target = request.get('target', request.get('version'))
+        if target is None:
+            raise IndexErrorBase('undo request requires target_version')
+        return index.undo_batch(request['expected_version'], target)
+    if method == 'undo_window' and request.keys() == {'cmd'}:
+        return index.undo_window()
     fields = {'cmd', 'view', 'window'} if method == 'intersect' else {'cmd', 'view'}
     if method in ('intersect', 'close_view') and request.keys() == fields:
         token = request['view']
@@ -93,7 +105,14 @@ def dispatch(index, views, request):
 
 def error(exc):
     code = getattr(exc, 'code', 'timeout' if isinstance(exc, TimeoutError) else 'io')
-    return {'ok': False, 'error': code, 'message': str(exc)}
+    result = {'ok': False, 'error': code, 'message': str(exc)}
+    reason = getattr(exc, 'reason', None)
+    if reason:
+        result['reason'] = reason
+    blocked_by = getattr(exc, 'blocked_by', None)
+    if blocked_by:
+        result['blocked_by'] = list(blocked_by)
+    return result
 
 
 def serve(directory, port):
