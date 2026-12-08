@@ -1,6 +1,7 @@
 """Length-prefixed JSON transport on IPv4 loopback."""
 import argparse
 import json
+import os
 import signal
 import socket
 import struct

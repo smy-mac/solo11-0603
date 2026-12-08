@@ -23,6 +23,7 @@ from tools._workload import SEED, plan, round_run, summary
 import durable_rectangle_tree
 
 TEST_CASES = {
+    'test_shutdown_deadline_with_inflight_reader': 'emergency shutdown deadline with a blocked in-flight page reader, followed by durable reopen',
     'test_closed_geometry_and_atomic_rejection': 'closed rectangle geometry, input validation, atomic rejection and view limits',
     'test_physical_split_condense_prune_and_root_contraction': 'physical splits, pruning, deletion, root contraction and reclamation',
     'test_capacity_leaves_boundaries_unchanged': 'capacity rejection preserves committed boundaries',

@@ -274,5 +274,29 @@ class IndexTests(unittest.TestCase):
                 self.assertEqual(digest(data), before)
 
 
+    def test_shutdown_deadline_with_inflight_reader(self):
+        import os
+        import signal
+        import time
+        service = Service(self.run_dir / 'shutdown', self.data, 'read_root')
+        try:
+            with connect(service.ready()) as sock:
+                rpc(sock, 'apply', expected_version=0, operations=[insert(1, [0, 0, 1, 1])])
+                token = rpc(sock, 'open_view')['view']
+                (service.run / 'armed').touch()
+                send(sock, {'cmd': 'intersect', 'view': token, 'window': ALL})
+                service.barrier()
+                started = time.monotonic()
+                os.kill(service.process.pid, signal.SIGTERM)
+                self.assertEqual(service.wait(15), 1)
+                self.assertLess(time.monotonic() - started, 15)
+                self.assertIn('service shutdown deadline exceeded', service.stderr.read_text())
+                self.assertNotIn('NameError', service.stderr.read_text())
+            with Index(self.data) as reopened:
+                self.assertEqual(scan(reopened)['ids'], [1])
+        finally:
+            # Exit 1 is the documented emergency outcome, not a graceful exit.
+            service.__exit__(RuntimeError, RuntimeError('expected emergency shutdown'), None)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
