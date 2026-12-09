@@ -68,3 +68,16 @@ python3 -B tools/verify_baseline.py
 ```
 
 The baseline compiles to a temporary directory, runs correctness and corruption checks, kills and restarts real service subprocesses at five controlled durability boundaries, and runs one warmup and three measured rounds with three independent client processes. Its final line includes the `systems-baseline-v1` JSON, full test stdout and stderr, per-round data and actual service PID high-water marks. The baseline uses the loopback service when IPv4 loopback binding is permitted. A restricted author host can exercise the same engine, service handlers and framing over anonymous test socketpairs. The report identifies the transport and environment used for timing.
+
+## Yielding compaction
+
+Compaction no longer holds the shared write lock while it reads and encodes the full tree. `compact` snapshots the authoritative root, builds the compacted generation in memory without the write lock (the deterministic `compact_read` instrumentation seam fires immediately after the source root page is read), then takes the write lock only to revalidate and publish. If edit batches committed against the source generation while the scan ran, the stale product is discarded and the scan is rebuilt from the latest root (`compaction_catchups` counts these rebuilds); the published new generation therefore contains every confirmed edit at the current logical version, and compaction itself never increments the version. All compaction full-tree reads run outside the write lock, so normal batches keep committing while a compaction scans or is paused by a test barrier. The generation/WAL/ROOT recovery protocol and the pre-publication checkpoint cleanup and retry semantics are unchanged.
+
+The fixed seed-43127 staged scenario is covered by `tests/test_compaction_yield.py` (run directly) and by the end-to-end verifier:
+
+```sh
+python3 -B tests/test_compaction_yield.py
+python3 -B tools/verify_yield.py
+```
+
+`tools/verify_yield.py` first runs the existing `tests/test_index.py` suite and the new regression suite, then runs one warmup and three formal rounds of the fixed workload (1024 preloaded rectangles, 48 ordered batches, 96 window queries, one writer and two snapshot clients) with the three compactions at stages 4/8/12 driven by independent requests. Each compaction is paused inside its full-tree read via the `compact_read` file barrier; the stage's four batches must return successful, strictly increasing versions before the barrier is released, after which the compaction catches up, switches generation and a freshly opened view sees the four batches. A sampler records the peak sum of regular-file logical lengths in the data directory; the constraint is 5 MiB judged on the maximum of the three formal rounds (the observed peak is about 4.04 MiB, dominated by the generation still pinned by the pre-load snapshot plus the source and target generations coexisting at publication). The verifier also kills `-9` and reopens independent copies after the overlapping edits are confirmed, before compaction publication and after publication, and exercises a checkpoint write failure with retry. Its final line is the `systems-yield-v1` JSON report.

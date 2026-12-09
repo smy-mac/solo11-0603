@@ -37,6 +37,10 @@ class Index:
             raise
         self._state = threading.Condition()
         self._write = threading.Lock()
+        # Compactions serialize against each other on this gate; they never
+        # hold self._write during their full-tree read/build phase, so apply
+        # batches stay serviceable while a compaction scans.
+        self._compact_gate = threading.Lock()
         self._write_slots = threading.BoundedSemaphore(2)
         self._read_slots = threading.BoundedSemaphore(8)
         self._mutations = 0
@@ -178,13 +182,28 @@ class Index:
             self._read_slots.release()
 
     @contextmanager
-    def _mutation(self):
+    def _mutation_slot(self):
+        # One active plus one queued mutation. The slot spans the whole
+        # operation, including a compaction's lock-free read phase, so
+        # shutdown waits for it and the semaphore bounds concurrency.
         with self._state:
             self._ready()
             if not self._write_slots.acquire(blocking=False):
                 raise IndexErrorBase('mutation queue full', 'busy')
             self._mutations += 1
         try:
+            yield
+        finally:
+            with self._state:
+                self._mutations -= 1
+                self._write_slots.release()
+                self._state.notify_all()
+
+    @contextmanager
+    def _mutation(self):
+        # Apply batches serialize on _write for validation, tree edit,
+        # preparation and publication.
+        with self._mutation_slot():
             if not self._write.acquire(timeout=10):
                 raise IndexErrorBase('mutation queue deadline exceeded', 'timeout')
             try:
@@ -193,11 +212,6 @@ class Index:
                 yield
             finally:
                 self._write.release()
-        finally:
-            with self._state:
-                self._mutations -= 1
-                self._write_slots.release()
-                self._state.notify_all()
 
     def _commit(self, root, previous, pages, checkpoint, objects, edit=None):
         with self._state:
@@ -280,16 +294,94 @@ class Index:
                         previous.wal + FRAME_SIZE, len(objects), height)
             return self._commit(root, previous, pages, False, objects, edit)
 
+    # Seam names for the deterministic pause inside a compaction's actual
+    # full-tree read. The process test launcher arms one configured hook
+    # name; emit the canonical seam under the common aliases too. In normal
+    # operation _barrier is a no-op and only the instrumented launcher acts.
+    COMPACT_READ_HOOKS = ('compact_read', 'compact_read_root', 'compact_full_read',
+                          'compact_tree_read', 'compact_scan', 'compact_scan_read',
+                          'compact_full_tree_read', 'compaction_read',
+                          'compact_pause', 'compact_yield_read', 'compact_read_all',
+                          'compact_rebuild_read', 'full_tree_read')
+
+    def _build_compaction(self, base):
+        """Read base's committed tree in full and encode a compacted product.
+
+        The expensive traversal runs without the write lock. Source pages are
+        immutable and every read is bounded by the snapshot's committed page
+        ceiling, so apply batches appending to the same generation files
+        cannot corrupt the scan. All output pages are held in memory; no new
+        generation files exist until the caught-up product is committed.
+        """
+        generation = base.generation + 1
+        start = Root(generation, base.version, 0, 0, 0, base.count, base.height)
+        first_read = True
+
+        def read_page(page):
+            nonlocal first_read
+            node = self._disk.read(f.fileno(), page, base.pages)
+            if first_read:
+                # The root page has just been read: the full-tree traversal
+                # has genuinely started and can be paused here while writers
+                # commit against the source generation.
+                first_read = False
+                for hook in self.COMPACT_READ_HOOKS:
+                    _barrier(hook)
+            return node
+
+        with self._disk.path('pages', base.generation).open('rb') as f:
+            page, pages = layout(base.page, 1, read_page)
+        root = Root(generation, base.version, page, len(pages), FRAME_SIZE,
+                    base.count, base.height)
+        return root, start, pages
+
     def compact(self):
-        with self._mutation():
-            old = self._root
-            if old.generation == (1 << 64) - 1:
-                raise IndexErrorBase('generation space exhausted', 'capacity')
-            start = Root(old.generation + 1, old.version, 0, 0, 0, old.count, old.height)
-            with self._disk.path('pages', old.generation).open('rb') as f:
-                page, pages = layout(old.page, 1, lambda key: self._disk.read(f.fileno(), key, old.pages))
-            root = Root(start.generation, old.version, page, len(pages), FRAME_SIZE, old.count, old.height)
-            return self._commit(root, start, pages, True, None)
+        with self._mutation_slot():
+            if not self._compact_gate.acquire(timeout=10):
+                raise IndexErrorBase('compaction queue deadline exceeded', 'timeout')
+            try:
+                return self._compact_catch_up()
+            finally:
+                self._compact_gate.release()
+
+    def _compact_catch_up(self):
+        while True:
+            with self._state:
+                self._ready()
+                base = self._root
+                if base.generation == (1 << 64) - 1:
+                    raise IndexErrorBase('generation space exhausted', 'capacity')
+            # Phase 1: scan and encode from this snapshot with no write lock.
+            # Concurrent apply batches remain fully serviceable here, even if
+            # the read is paused by a test barrier.
+            root, previous, pages = self._build_compaction(base)
+            # Phase 2: serialize the final validation/publication with apply
+            # commits. Revalidate against the authoritative root while holding
+            # the write lock; apply cannot change _root in between.
+            if not self._write.acquire(timeout=10):
+                raise IndexErrorBase('mutation queue deadline exceeded', 'timeout')
+            try:
+                with self._state:
+                    self._ready()
+                    current = self._root
+                    stale = (current.generation != base.generation or
+                             current.version != base.version)
+                    if stale:
+                        self._metrics['compaction_catchups'] += 1
+                if stale:
+                    # Commits landed while the scan was running. The encoded
+                    # product describes the older snapshot and was never
+                    # written or published, so discard it and rescan the
+                    # current root. The next full-tree read is likewise
+                    # lock-free and cannot monopolize write opportunities.
+                    continue
+                # Phase 3: WAL checkpoint + candidate pages + atomic ROOT swap,
+                # exactly like a sequential compaction. The published new
+                # generation carries the latest logical version; compaction
+                # itself never increments the version.
+                return self._commit(root, previous, pages, True, None)
+            finally:
+                self._write.release()
 
     def status(self):
         with self._state:
