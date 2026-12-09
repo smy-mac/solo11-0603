@@ -6,7 +6,7 @@ import re
 import stat
 import struct
 
-from ._tree import Corruption, IndexErrorBase, MAX_OBJECTS, MIN_FILL, PAGE, decode, seal, unseal
+from ._tree import Corruption, IndexErrorBase, MAX_OBJECTS, MIN_FILL, PAGE, decode, rectangle, seal, unseal
 
 TOTAL = 128 << 20
 WRITE_LIMIT = 64 << 20
@@ -15,6 +15,12 @@ ROOT = struct.Struct('<4s7Q')
 FRAME = struct.Struct('<4s7Q')
 FRAME_SIZE = FRAME.size + 4
 MANAGED = re.compile(r'(?:pages|wal)\.[1-9][0-9]{0,19}\Z')
+DRAFT_HEADER = struct.Struct('<4s4Q')
+DRAFT_OP = struct.Struct('<BQ4i')
+DRAFT_VALID = 0
+DRAFT_INVALID = 1
+INSERT = 1
+DELETE = 2
 
 
 @dataclass(frozen=True)
@@ -30,6 +36,56 @@ class Root:
     def encode(self):
         return seal(ROOT.pack(b'DRR1', self.generation, self.version, self.page,
                               self.pages, self.wal, self.count, self.height))
+
+
+@dataclass(frozen=True)
+class Draft:
+    """One pending, not yet published edit batch kept durable per directory."""
+    base_version: int
+    operations: tuple
+    state: int = DRAFT_VALID
+    published: int = 0
+
+    @property
+    def ids(self):
+        return frozenset(key for _, key, _ in self.operations)
+
+    def encode(self):
+        body = DRAFT_HEADER.pack(b'DRD1', self.base_version, self.state, self.published,
+                                 len(self.operations))
+        for kind, key, rect in self.operations:
+            body += DRAFT_OP.pack(kind, key, *(rect or (0, 0, 0, 0)))
+        return seal(body)
+
+    @staticmethod
+    def decode(raw, label='DRAFT'):
+        data = unseal(raw, len(raw), label)
+        if len(data) < DRAFT_HEADER.size:
+            raise Corruption(f'{label}: short header')
+        magic, base_version, state, published, count = DRAFT_HEADER.unpack_from(data)
+        if (magic != b'DRD1' or base_version >= 1 << 64 or published >= 1 << 64 or
+                state not in (DRAFT_VALID, DRAFT_INVALID) or not 1 <= count <= 32):
+            raise Corruption(f'{label}: invalid metadata')
+        if len(data) != DRAFT_HEADER.size + count * DRAFT_OP.size:
+            raise Corruption(f'{label}: size mismatch')
+        operations = []
+        for i in range(count):
+            kind, key, *rect = DRAFT_OP.unpack_from(data, DRAFT_HEADER.size + i * DRAFT_OP.size)
+            if kind == INSERT:
+                try:
+                    box = rectangle(list(rect))
+                except IndexErrorBase as exc:
+                    raise Corruption(f'{label}: invalid rectangle') from exc
+            elif kind == DELETE:
+                if any(rect):
+                    raise Corruption(f'{label}: delete carries a rectangle')
+                box = None
+            else:
+                raise Corruption(f'{label}: invalid operation kind')
+            if not 0 <= key < 1 << 63:
+                raise Corruption(f'{label}: invalid ID')
+            operations.append((kind, key, box))
+        return Draft(base_version, tuple(operations), state, published)
 
 
 def write_all(fd, data):
@@ -85,6 +141,52 @@ class Disk:
             os.fsync(f.fileno())
         os.replace(self.directory / 'ROOT.pending', self.directory / 'ROOT')
         os.fsync(self.dir_fd)
+
+    def write_draft(self, draft, barrier):
+        # Atomic replace: recovery finds either no draft or a complete one.
+        pending = self.directory / 'DRAFT.pending'
+        try:
+            with pending.open('xb', buffering=0) as f:
+                raw = draft.encode()
+                write_all(f.fileno(), raw[:len(raw) // 2])
+                barrier('save_partial')
+                write_all(f.fileno(), raw[len(raw) // 2:])
+                os.fsync(f.fileno())
+            os.replace(pending, self.directory / 'DRAFT')
+            os.fsync(self.dir_fd)
+        except BaseException:
+            try:
+                pending.unlink()
+            except OSError:
+                pass
+            raise
+
+    def remove_draft(self):
+        try:
+            (self.directory / 'DRAFT').unlink()
+        except FileNotFoundError:
+            pass
+        os.fsync(self.dir_fd)
+
+    def recover_draft(self, version):
+        stale = self.directory / 'DRAFT.pending'
+        if stale.exists():
+            self.remove({'DRAFT.pending'})
+        path = self.directory / 'DRAFT'
+        if not path.exists():
+            return None
+        with path.open('rb') as f:
+            draft = Draft.decode(f.read())
+        if draft.published:
+            if draft.published == version:
+                # The publish committed before the crash; the draft is consumed.
+                self.remove({'DRAFT'})
+                return None
+            # The publish never committed; clear the stale marker durably so a
+            # later version can never collide with it, then keep the draft.
+            draft = Draft(draft.base_version, draft.operations, draft.state)
+            self.write_draft(draft, lambda _: None)
+        return draft
 
     def prepare(self, root, previous, pages, checkpoint, barrier):
         frame = seal(FRAME.pack(b'DRC1' if checkpoint else b'DRW1', root.generation,

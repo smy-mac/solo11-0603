@@ -7,7 +7,7 @@ import secrets
 import threading
 import time
 
-from ._disk import Disk, FRAME_SIZE, Root, TOTAL, WRITE_LIMIT
+from ._disk import DELETE, DRAFT_INVALID, DRAFT_VALID, Disk, Draft, FRAME_SIZE, INSERT, Root, TOTAL, WRITE_LIMIT
 from ._tree import Corruption, Edit, IndexErrorBase, MAX_OBJECTS, PAGE, layout, overlaps, rectangle
 
 __all__ = ['Index', 'IndexErrorBase', 'Corruption']
@@ -30,6 +30,7 @@ class Index:
             except BlockingIOError as exc:
                 raise IndexErrorBase('directory already open', 'busy') from exc
             self._root, self._objects = self._disk.recover()
+            self._draft = self._disk.recover_draft(self._root.version)
         except BaseException:
             if self._lock_fd is not None:
                 os.close(self._lock_fd)
@@ -199,13 +200,18 @@ class Index:
                 self._write_slots.release()
                 self._state.notify_all()
 
-    def _commit(self, root, previous, pages, checkpoint, objects, edit=None):
+    def _commit(self, root, previous, pages, checkpoint, objects, edit=None, phase=None,
+                invalidate_draft=None):
         with self._state:
             self._disk.preflight(len(pages) * PAGE + FRAME_SIZE, 2 if checkpoint else 0,
                                  TOTAL if checkpoint else WRITE_LIMIT)
-        phase = 'compact' if checkpoint else 'apply'
+        phase = phase or ('compact' if checkpoint else 'apply')
         preparation_error = None
         try:
+            if invalidate_draft is not None:
+                # The conflicting batch is known acceptable; make the draft's
+                # invalidation durable before the version transition itself.
+                self._disk.write_draft(invalidate_draft, lambda _: None)
             try:
                 self._disk.prepare(root, previous, pages, checkpoint, _barrier)
             except OSError as exc:
@@ -229,6 +235,8 @@ class Index:
             raise preparation_error
         with self._state:
             self._root = root
+            if invalidate_draft is not None:
+                self._draft = invalidate_draft
             if checkpoint:
                 self._retired.add(root.generation - 1)
                 self._metrics['compactions'] += 1
@@ -239,46 +247,161 @@ class Index:
                 self._metrics['condensed'] += edit.condensed
         return {'version': root.version, 'generation': root.generation}
 
-    def apply(self, expected_version, operations):
+    @staticmethod
+    def _check_batch(expected_version, operations):
         if type(expected_version) is not int or not 0 <= expected_version < 1 << 64:
             raise IndexErrorBase('invalid expected version')
         if type(operations) not in (list, tuple) or not 1 <= len(operations) <= 32:
             raise IndexErrorBase('expected 1 to 32 operations')
+
+    def _plan(self, operations):
+        # Validate the ordered batch against a copy of the committed objects.
+        objects = self._objects.copy()
+        planned = []
+        for op in operations:
+            if type(op) is not dict or type(op.get('id')) is not int or not 0 <= op['id'] < 1 << 63:
+                raise IndexErrorBase('invalid operation or ID')
+            key = op['id']
+            if op.get('op') == 'insert' and op.keys() == {'op', 'id', 'rect'}:
+                if key in objects:
+                    raise IndexErrorBase('insert ID already exists')
+                rect = objects[key] = rectangle(op['rect'])
+                if len(objects) > MAX_OBJECTS:
+                    raise IndexErrorBase('object capacity exhausted', 'capacity')
+                planned.append((INSERT, key, rect))
+            elif op.get('op') == 'delete' and op.keys() == {'op', 'id'}:
+                if key not in objects:
+                    raise IndexErrorBase('delete ID does not exist')
+                planned.append((DELETE, key, objects.pop(key)))
+            else:
+                raise IndexErrorBase('invalid operation fields')
+        return planned, objects
+
+    def _build(self, previous, planned, objects):
+        with self._disk.path('pages', previous.generation).open('rb') as f:
+            edit = Edit(lambda page: self._disk.read(f.fileno(), page, previous.pages))
+            ref = previous.page
+            for kind, key, rect in planned:
+                ref = edit.insert(ref, (key, rect)) if kind == INSERT else edit.delete(ref, (key, rect))
+            height = edit.node(ref).level + 1 if ref else 0
+            page, pages = layout(ref, previous.pages + 1)
+        root = Root(previous.generation, previous.version + 1, page, previous.pages + len(pages),
+                    previous.wal + FRAME_SIZE, len(objects), height)
+        return root, pages, edit
+
+    def apply(self, expected_version, operations):
+        self._check_batch(expected_version, operations)
         with self._mutation():
             previous = self._root
             if expected_version != previous.version:
                 raise IndexErrorBase('logical version has changed', 'conflict')
             if previous.version == (1 << 64) - 1:
                 raise IndexErrorBase('version space exhausted', 'capacity')
+            planned, objects = self._plan(operations)
+            root, pages, edit = self._build(previous, planned, objects)
+            invalidate = None
+            with self._state:
+                draft = self._draft
+            if (draft is not None and draft.state == DRAFT_VALID and
+                    draft.ids & {key for _, key, _ in planned}):
+                invalidate = Draft(draft.base_version, draft.operations, DRAFT_INVALID)
+            return self._commit(root, previous, pages, False, objects, edit,
+                                invalidate_draft=invalidate)
+
+    def save_draft(self, expected_version, operations):
+        self._check_batch(expected_version, operations)
+        with self._mutation():
+            if expected_version != self._root.version:
+                raise IndexErrorBase('logical version has changed', 'conflict')
+            if self._draft is not None:
+                raise IndexErrorBase('a draft is already pending', 'conflict')
+            planned, _ = self._plan(operations)
+            stored = tuple((kind, key, rect if kind == INSERT else None)
+                           for kind, key, rect in planned)
+            draft = Draft(expected_version, stored)
+            self._disk.write_draft(draft, _barrier)
+            _barrier('save_after_durable')
+            self._draft = draft
+            return {'base_version': expected_version}
+
+    def preview_draft(self, window):
+        window = rectangle(window)
+        if not self._read_slots.acquire(blocking=False):
+            raise IndexErrorBase('reader capacity exhausted', 'busy')
+        try:
+            with self._state:
+                self._ready()
+                draft = self._draft
+                if draft is None:
+                    raise IndexErrorBase('no pending draft', 'conflict')
+                if draft.state != DRAFT_VALID:
+                    raise IndexErrorBase('draft was invalidated by a committed batch', 'conflict')
+                version = self._root.version
+                merged = dict(self._objects)
+            for kind, key, rect in draft.operations:
+                if kind == INSERT:
+                    merged[key] = rect
+                else:
+                    merged.pop(key, None)
+            return {'version': version, 'base_version': draft.base_version,
+                    'ids': sorted(key for key, rect in merged.items() if overlaps(rect, window))}
+        finally:
+            self._read_slots.release()
+
+    def publish_draft(self, expected_version):
+        if type(expected_version) is not int or not 0 <= expected_version < 1 << 64:
+            raise IndexErrorBase('invalid expected version')
+        with self._mutation():
+            previous = self._root
+            with self._state:
+                draft = self._draft
+            if draft is None:
+                raise IndexErrorBase('no pending draft', 'conflict')
+            if draft.state != DRAFT_VALID:
+                raise IndexErrorBase('draft was invalidated by a committed batch', 'conflict')
+            if expected_version != previous.version:
+                raise IndexErrorBase('logical version has changed', 'conflict')
+            if previous.version == (1 << 64) - 1:
+                raise IndexErrorBase('version space exhausted', 'capacity')
             objects = self._objects.copy()
             planned = []
-            for op in operations:
-                if type(op) is not dict or type(op.get('id')) is not int or not 0 <= op['id'] < 1 << 63:
-                    raise IndexErrorBase('invalid operation or ID')
-                key = op['id']
-                if op.get('op') == 'insert' and op.keys() == {'op', 'id', 'rect'}:
+            for kind, key, rect in draft.operations:
+                if kind == INSERT:
                     if key in objects:
-                        raise IndexErrorBase('insert ID already exists')
-                    rect = objects[key] = rectangle(op['rect'])
-                    if len(objects) > MAX_OBJECTS:
-                        raise IndexErrorBase('object capacity exhausted', 'capacity')
-                    planned.append(('insert', (key, rect)))
-                elif op.get('op') == 'delete' and op.keys() == {'op', 'id'}:
-                    if key not in objects:
-                        raise IndexErrorBase('delete ID does not exist')
-                    planned.append(('delete', (key, objects.pop(key))))
+                        raise Corruption('draft insert ID already committed')
+                    objects[key] = rect
+                    planned.append((INSERT, key, rect))
                 else:
-                    raise IndexErrorBase('invalid operation fields')
-            with self._disk.path('pages', previous.generation).open('rb') as f:
-                edit = Edit(lambda page: self._disk.read(f.fileno(), page, previous.pages))
-                ref = previous.page
-                for action, item in planned:
-                    ref = edit.insert(ref, item) if action == 'insert' else edit.delete(ref, item)
-                height = edit.node(ref).level + 1 if ref else 0
-                page, pages = layout(ref, previous.pages + 1)
-            root = Root(previous.generation, previous.version + 1, page, previous.pages + len(pages),
-                        previous.wal + FRAME_SIZE, len(objects), height)
-            return self._commit(root, previous, pages, False, objects, edit)
+                    if key not in objects:
+                        raise Corruption('draft delete ID missing from committed objects')
+                    planned.append((DELETE, key, objects.pop(key)))
+            marked = Draft(draft.base_version, draft.operations, DRAFT_VALID, previous.version + 1)
+            try:
+                self._disk.write_draft(marked, lambda _: None)
+            except BaseException:
+                with self._state:
+                    self._failed = True
+                raise
+            root, pages, edit = self._build(previous, planned, objects)
+            result = self._commit(root, previous, pages, False, objects, edit, phase='publish')
+            try:
+                self._disk.remove_draft()
+            except OSError:
+                # The publish marker matches the committed version, so recovery
+                # removes the leftover file; the draft is consumed regardless.
+                pass
+            with self._state:
+                self._draft = None
+            return result
+
+    def discard_draft(self):
+        with self._mutation():
+            if self._draft is None:
+                raise IndexErrorBase('no pending draft', 'conflict')
+            self._disk.remove_draft()
+            with self._state:
+                self._draft = None
+            return {}
 
     def compact(self):
         with self._mutation():
@@ -297,9 +420,16 @@ class Index:
             self._expire()
             self._reclaim()
             root = self._root
+            draft = self._draft
             sizes = self._disk.files()
             pending = sum(sizes.get(f'{kind}.{g}', 0) for g in self._retired for kind in ('pages', 'wal'))
             return dict(version=root.version, generation=root.generation, height=root.height,
                         objects=root.count, occupied_bytes=sum(sizes.values()), views=len(self._views),
                         pending_reclaim_bytes=pending, root_page=root.page, committed_pages=root.pages,
-                        committed_wal_bytes=root.wal, **self._metrics)
+                        committed_wal_bytes=root.wal,
+                        draft=None if draft is None else {
+                            'base_version': draft.base_version,
+                            'operations': len(draft.operations),
+                            'state': 'valid' if draft.state == DRAFT_VALID else 'invalid',
+                            'ids': sorted(draft.ids)},
+                        **self._metrics)

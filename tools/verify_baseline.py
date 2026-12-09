@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from tools._harness import PYTHON, TRANSPORT, require
 from tools._workload import SEED, plan, round_run, summary
+from tools._drafts import draft_scenarios
 import durable_rectangle_tree
 
 TEST_CASES = {
@@ -32,6 +33,10 @@ TEST_CASES = {
     'test_query_in_flight_across_update_and_compaction': 'actual page read overlaps writers and physical publication',
     'test_five_sigkill_boundaries': 'five SIGKILL and restart boundaries, including truncation and resumed commits',
     'test_corruption_refuses_startup_and_preserves_files': 'committed corruption refuses startup and preserves files',
+    'test_draft_lifecycle_and_atomic_rejection': 'draft save validation, preview semantics, publication, discard and view isolation',
+    'test_draft_conflict_invalidation': 'conflicting commits durably invalidate the draft; rejected batches keep it publishable',
+    'test_draft_service_lifecycle': 'draft commands over the loopback service survive reconnection and restart',
+    'test_draft_sigkill_boundaries': 'SIGKILL during save and publish recovers to empty-or-complete drafts and committed versions',
 }
 
 
@@ -119,11 +124,16 @@ def main():
                 py_compile.compile(str(path), cfile=str(work / f'{i}.pyc'), doraise=True)
             report['build'] = {'compiler': 'stdlib py_compile', 'sources': [str(p.relative_to(ROOT)) for p in sources]}
             run_tests(work, report)
+            report['drafts'] = draft_scenarios(work / 'drafts', data)
             for i in range(4):
                 report['rounds'].append({'warmup': i == 0, **round_run(work / f'round-{i}', data)})
         report['checks'].extend([
             {'name': 'staged independent writer and two snapshot readers match the flat oracle', 'passed': True},
             {'name': 'three physical compactions per round preserve pinned state and reclaim old generation files', 'passed': True},
+            {'name': 'draft preview reflects later commits across compaction and restart; only the preview contains the draft', 'passed': True},
+            {'name': 'conflicting normal batch commits in full and durably invalidates the draft; discard permits a new draft', 'passed': True},
+            {'name': 'draft preview and publish make progress beside a paused reader in all three measured rounds, matching the frozen control', 'passed': True},
+            {'name': 'save and publish SIGKILL boundaries recover to empty-or-complete drafts and committed versions; version 35 continues', 'passed': True},
         ])
         measured = report['rounds'][1:]
         measurements = [

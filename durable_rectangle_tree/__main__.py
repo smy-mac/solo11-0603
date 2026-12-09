@@ -78,6 +78,14 @@ def dispatch(index, views, request):
         return index.status() if method == 'status' else index.compact()
     if method == 'apply' and request.keys() == {'cmd', 'expected_version', 'operations'}:
         return index.apply(request['expected_version'], request['operations'])
+    if method == 'save_draft' and request.keys() == {'cmd', 'expected_version', 'operations'}:
+        return index.save_draft(request['expected_version'], request['operations'])
+    if method == 'preview_draft' and request.keys() == {'cmd', 'window'}:
+        return index.preview_draft(request['window'])
+    if method == 'publish_draft' and request.keys() == {'cmd', 'expected_version'}:
+        return index.publish_draft(request['expected_version'])
+    if method == 'discard_draft' and request.keys() == {'cmd'}:
+        return index.discard_draft()
     fields = {'cmd', 'view', 'window'} if method == 'intersect' else {'cmd', 'view'}
     if method in ('intersect', 'close_view') and request.keys() == fields:
         token = request['view']

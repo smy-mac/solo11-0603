@@ -3,6 +3,7 @@ import array
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import select
 import signal
@@ -108,7 +109,7 @@ def rpc(sock, cmd, **fields):
 
 
 class Service:
-    def __init__(self, run, data, hook=None):
+    def __init__(self, run, data, hook=None, memory_mib=None):
         self.stdout = run / 'stdout'
         self.stderr = run / 'stderr'
         self.command = [PYTHON, '-B']
@@ -118,6 +119,12 @@ class Service:
             self.command += ['-m', 'durable_rectangle_tree']
         self.command += ['serve', '--dir', str(data), '--port', '0']
         run.mkdir()
+        preexec = None
+        if memory_mib:
+            limit = memory_mib << 20
+
+            def preexec():
+                resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         self.broker = peer = None
         if TRANSPORT != 'ipv4-loopback':
             self.broker, peer = socket.socketpair(type=socket.SOCK_DGRAM)
@@ -126,7 +133,8 @@ class Service:
         with self.stdout.open('wb') as out, self.stderr.open('wb') as err:
             try:
                 self.process = subprocess.Popen(self.command, cwd=ROOT, stdout=out, stderr=err,
-                                                pass_fds=(peer.fileno(),) if peer else ())
+                                                pass_fds=(peer.fileno(),) if peer else (),
+                                                preexec_fn=preexec)
             finally:
                 if peer:
                     peer.close()
