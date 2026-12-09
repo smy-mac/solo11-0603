@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 
+from ._changes import BACKLOG_LIMIT, ChangeStore
 from ._disk import Disk, FRAME_SIZE, Root, TOTAL, WRITE_LIMIT
 from ._tree import Corruption, Edit, IndexErrorBase, MAX_OBJECTS, PAGE, layout, overlaps, rectangle
 
@@ -30,6 +31,9 @@ class Index:
             except BlockingIOError as exc:
                 raise IndexErrorBase('directory already open', 'busy') from exc
             self._root, self._objects = self._disk.recover()
+            self._changes = ChangeStore(self._disk.directory)
+            self._changes.recover(self._root.version)
+            self._stream_visible = self._root.version
         except BaseException:
             if self._lock_fd is not None:
                 os.close(self._lock_fd)
@@ -199,7 +203,7 @@ class Index:
                 self._write_slots.release()
                 self._state.notify_all()
 
-    def _commit(self, root, previous, pages, checkpoint, objects, edit=None):
+    def _commit(self, root, previous, pages, checkpoint, objects, edit=None, changes=None):
         with self._state:
             self._disk.preflight(len(pages) * PAGE + FRAME_SIZE, 2 if checkpoint else 0,
                                  TOTAL if checkpoint else WRITE_LIMIT)
@@ -218,6 +222,10 @@ class Index:
                 else:
                     raise
             if preparation_error is None:
+                if changes is not None:
+                    # The change record precedes ROOT publication, so recovery
+                    # can always reconcile a dangling record with the tree.
+                    self._changes.append(root.version, changes)
                 _barrier(phase + '_before_root')
                 self._disk.publish(root)
                 _barrier(phase + '_after_root')
@@ -229,6 +237,7 @@ class Index:
             raise preparation_error
         with self._state:
             self._root = root
+            self._stream_visible = root.version
             if checkpoint:
                 self._retired.add(root.generation - 1)
                 self._metrics['compactions'] += 1
@@ -250,8 +259,13 @@ class Index:
                 raise IndexErrorBase('logical version has changed', 'conflict')
             if previous.version == (1 << 64) - 1:
                 raise IndexErrorBase('version space exhausted', 'capacity')
+            with self._state:
+                if self._changes.enabled and self._changes.backlog(self._stream_visible) >= BACKLOG_LIMIT:
+                    raise IndexErrorBase(
+                        f'subscriber backlog limit of {BACKLOG_LIMIT} reached', 'capacity')
             objects = self._objects.copy()
             planned = []
+            change_map = {}
             for op in operations:
                 if type(op) is not dict or type(op.get('id')) is not int or not 0 <= op['id'] < 1 << 63:
                     raise IndexErrorBase('invalid operation or ID')
@@ -259,16 +273,31 @@ class Index:
                 if op.get('op') == 'insert' and op.keys() == {'op', 'id', 'rect'}:
                     if key in objects:
                         raise IndexErrorBase('insert ID already exists')
+                    before = self._objects.get(key)
                     rect = objects[key] = rectangle(op['rect'])
                     if len(objects) > MAX_OBJECTS:
                         raise IndexErrorBase('object capacity exhausted', 'capacity')
                     planned.append(('insert', (key, rect)))
+                    if before is None:
+                        change_map[key] = (None, rect)
+                    else:
+                        change_map[key] = (before, rect)
                 elif op.get('op') == 'delete' and op.keys() == {'op', 'id'}:
                     if key not in objects:
                         raise IndexErrorBase('delete ID does not exist')
-                    planned.append(('delete', (key, objects.pop(key))))
+                    before = self._objects[key]
+                    rect = objects.pop(key)
+                    planned.append(('delete', (key, rect)))
+                    after = objects.get(key)
+                    if before == after:
+                        change_map.pop(key, None)
+                    else:
+                        change_map[key] = (before, after)
                 else:
                     raise IndexErrorBase('invalid operation fields')
+            changes = [(key, before, after)
+                       for key, (before, after) in sorted(change_map.items())
+                       if before != after]
             with self._disk.path('pages', previous.generation).open('rb') as f:
                 edit = Edit(lambda page: self._disk.read(f.fileno(), page, previous.pages))
                 ref = previous.page
@@ -278,7 +307,8 @@ class Index:
                 page, pages = layout(ref, previous.pages + 1)
             root = Root(previous.generation, previous.version + 1, page, previous.pages + len(pages),
                         previous.wal + FRAME_SIZE, len(objects), height)
-            return self._commit(root, previous, pages, False, objects, edit)
+            return self._commit(root, previous, pages, False, objects, edit,
+                                changes if self._changes.enabled else None)
 
     def compact(self):
         with self._mutation():
@@ -291,6 +321,30 @@ class Index:
             root = Root(start.generation, old.version, page, len(pages), FRAME_SIZE, old.count, old.height)
             return self._commit(root, start, pages, True, None)
 
+    def enable_subscription(self):
+        with self._state:
+            self._ready()
+            self._changes.enable(self._root.version)
+            self._stream_visible = self._root.version
+            return {'enabled': True, 'version': self._changes.head,
+                    'acknowledged': self._changes.ack}
+
+    def read_changes(self, start):
+        with self._state:
+            self._ready()
+            version, changes = self._changes.read(start, self._stream_visible)
+            return {'version': version, 'changes': changes,
+                    'committed_version': self._stream_visible,
+                    'acknowledged': self._changes.ack, 'backlog': self._changes.backlog(self._stream_visible)}
+
+    def acknowledge(self, version):
+        with self._state:
+            self._ready()
+            acknowledged = self._changes.acknowledge(version, _barrier)
+            return {'acknowledged': acknowledged,
+                    'committed_version': self._stream_visible,
+                    'backlog': self._changes.backlog(self._stream_visible)}
+
     def status(self):
         with self._state:
             self._ready()
@@ -299,7 +353,16 @@ class Index:
             root = self._root
             sizes = self._disk.files()
             pending = sum(sizes.get(f'{kind}.{g}', 0) for g in self._retired for kind in ('pages', 'wal'))
-            return dict(version=root.version, generation=root.generation, height=root.height,
-                        objects=root.count, occupied_bytes=sum(sizes.values()), views=len(self._views),
-                        pending_reclaim_bytes=pending, root_page=root.page, committed_pages=root.pages,
-                        committed_wal_bytes=root.wal, **self._metrics)
+            result = dict(version=root.version, generation=root.generation, height=root.height,
+                          objects=root.count, occupied_bytes=sum(sizes.values()), views=len(self._views),
+                          pending_reclaim_bytes=pending, root_page=root.page, committed_pages=root.pages,
+                          committed_wal_bytes=root.wal, **self._metrics)
+            if self._changes.enabled:
+                result['subscription'] = {
+                    'enabled': True, 'committed_version': self._stream_visible,
+                    'acknowledged': self._changes.ack,
+                    'backlog': self._changes.backlog(self._stream_visible),
+                    'backlog_limit': BACKLOG_LIMIT,
+                    'change_stream_bytes': self._changes.stream_bytes(),
+                    'subscriber_bytes': self._changes.subscriber_bytes()}
+            return result

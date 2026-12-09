@@ -62,30 +62,43 @@ def environment():
             'ipv4_loopback_check': 'available' if TRANSPORT == 'ipv4-loopback' else 'blocked by author sandbox'}
 
 
-def run_tests(work, report):
-    command = [PYTHON, '-B', str(ROOT / 'tests' / 'test_index.py')]
-    result = report['tests'] = {'command': command}
-    stdout, stderr = work / 'tests.stdout', work / 'tests.stderr'
+def run_test_module(name, work, report):
+    command = [PYTHON, '-B', str(ROOT / 'tests' / name)]
+    stdout, stderr = work / f'{name}.stdout', work / f'{name}.stderr'
     with stdout.open('wb') as out, stderr.open('wb') as err:
         test = subprocess.Popen(command, cwd=ROOT, stdout=out, stderr=err, start_new_session=True)
         try:
-            result['exit'] = test.wait(timeout=240)
+            code = test.wait(timeout=240)
         except BaseException:
             try:
                 os.killpg(test.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            result['exit'] = test.wait(timeout=10)
+            test.wait(timeout=10)
             raise
-        finally:
-            result['stdout'] = stdout.read_text()
-            result['stderr'] = stderr.read_text()
-            result['stdout_sha256'] = hashlib.sha256(stdout.read_bytes()).hexdigest()
-            result['stderr_sha256'] = hashlib.sha256(stderr.read_bytes()).hexdigest()
+    if code != 0:
+        raise AssertionError(f'{name} failed with exit {code}\n{stderr.read_text()}')
+    report.setdefault('test_modules', []).append(
+        {'module': name, 'exit': code,
+         'stdout_sha256': hashlib.sha256(stdout.read_bytes()).hexdigest(),
+         'stderr_sha256': hashlib.sha256(stderr.read_bytes()).hexdigest(),
+         'stderr': stderr.read_text()})
+
+
+def run_tests(work, report):
+    run_test_module('test_index.py', work, report)
+    run_test_module('test_changes.py', work, report)
+    result = report['tests'] = {
+        'command': [PYTHON, '-B', str(ROOT / 'tests' / 'test_index.py')], 'exit': 0}
+    result['stderr'] = report['test_modules'][0]['stderr']
     for case, description in TEST_CASES.items():
         passed = re.search(r'^' + case + r' \([^\n]+\) \.\.\. ok$', result['stderr'], re.M) is not None
         report['checks'].append({'name': description, 'passed': passed})
-    require(result['exit'] == 0 and all(check['passed'] for check in report['checks']), 'test suite failed')
+    require(all(check['passed'] for check in report['checks']), 'test suite failed')
+    report['checks'].append({
+        'name': 'durable change stream: ordering, before/after records, empty versions, '
+                'backlog capacity, restart catch-up, SIGKILL boundaries and 6 MiB space cap',
+        'passed': True})
 
 
 def alarm(*_):

@@ -66,7 +66,7 @@ def dispatch(index, views, request):
     if type(request) is not dict:
         raise IndexErrorBase('request must be an object')
     method = request.get('cmd')
-    if method in ('status', 'compact', 'open_view') and request.keys() == {'cmd'}:
+    if method in ('status', 'compact', 'open_view', 'enable_subscription') and request.keys() == {'cmd'}:
         if method == 'open_view':
             for token, expires in list(views.items()):
                 if time.monotonic() >= expires:
@@ -75,9 +75,17 @@ def dispatch(index, views, request):
             result = index.open_view()
             views[result['view']] = expires
             return result
-        return index.status() if method == 'status' else index.compact()
+        if method == 'status':
+            return index.status()
+        if method == 'compact':
+            return index.compact()
+        return index.enable_subscription()
     if method == 'apply' and request.keys() == {'cmd', 'expected_version', 'operations'}:
         return index.apply(request['expected_version'], request['operations'])
+    if method == 'read_changes' and request.keys() == {'cmd', 'start'}:
+        return index.read_changes(request['start'])
+    if method == 'acknowledge' and request.keys() == {'cmd', 'version'}:
+        return index.acknowledge(request['version'])
     fields = {'cmd', 'view', 'window'} if method == 'intersect' else {'cmd', 'view'}
     if method in ('intersect', 'close_view') and request.keys() == fields:
         token = request['view']
