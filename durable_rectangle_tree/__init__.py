@@ -9,6 +9,7 @@ import time
 
 from ._disk import Disk, FRAME_SIZE, Root, TOTAL, WRITE_LIMIT
 from ._tree import Corruption, Edit, IndexErrorBase, MAX_OBJECTS, PAGE, layout, overlaps, rectangle
+from ._backup import backup_directory
 
 __all__ = ['Index', 'IndexErrorBase', 'Corruption']
 
@@ -290,6 +291,15 @@ class Index:
                 page, pages = layout(old.page, 1, lambda key: self._disk.read(f.fileno(), key, old.pages))
             root = Root(start.generation, old.version, page, len(pages), FRAME_SIZE, old.count, old.height)
             return self._commit(root, start, pages, True, None)
+
+    def backup(self, directory):
+        """Back up the currently committed version to a new directory.
+
+        The destination must not exist. The returned mapping carries the
+        backed-up logical ``version``; the produced directory opens with the
+        same :class:`Index` API and can accept further commits.
+        """
+        return backup_directory(self, directory, _barrier)
 
     def status(self):
         with self._state:

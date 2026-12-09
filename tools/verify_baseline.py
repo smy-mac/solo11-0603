@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from tools._harness import PYTHON, TRANSPORT, require
 from tools._workload import SEED, plan, round_run, summary
+from tools._backup_check import PEAK_LIMIT_BYTES
 import durable_rectangle_tree
 
 TEST_CASES = {
@@ -32,6 +33,9 @@ TEST_CASES = {
     'test_query_in_flight_across_update_and_compaction': 'actual page read overlaps writers and physical publication',
     'test_five_sigkill_boundaries': 'five SIGKILL and restart boundaries, including truncation and resumed commits',
     'test_corruption_refuses_startup_and_preserves_files': 'committed corruption refuses startup and preserves files',
+    'test_backup_embedded_snapshot_restores_and_continues_independently': 'online embedded backup states the logical version, restores independently and continues; source stays isolated',
+    'test_backup_io_error_preserves_source_and_allows_retry': 'backup write I/O error preserves the confirmed source and allows retry',
+    'test_backup_loopback_command_reports_logical_version': 'loopback backup command publishes a new directory and reports the logical version',
 }
 
 
@@ -88,6 +92,66 @@ def run_tests(work, report):
     require(result['exit'] == 0 and all(check['passed'] for check in report['checks']), 'test suite failed')
 
 
+def run_backup_suite(work, report):
+    """Run the seed-43127 online backup acceptance regression as a subprocess."""
+    command = [PYTHON, '-B', str(ROOT / 'tools' / 'verify_backup.py'),
+               '--work', str(work / 'backup')]
+    result = report['backup'] = {'command': command}
+    stdout, stderr = work / 'backup.stdout', work / 'backup.stderr'
+    with stdout.open('wb') as out, stderr.open('wb') as err:
+        backup = subprocess.Popen(command, cwd=ROOT, stdout=out, stderr=err, start_new_session=True)
+        try:
+            result['exit'] = backup.wait(timeout=300)
+        except BaseException:
+            try:
+                os.killpg(backup.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            result['exit'] = backup.wait(timeout=10)
+            raise
+        finally:
+            result['stdout'] = stdout.read_text()
+            result['stderr'] = stderr.read_text()
+    report_line = next((line for line in result['stdout'].splitlines()
+                        if line.startswith('{"kind":"systems-backup-v1"')), None)
+    require(report_line is not None, 'backup verifier did not emit its JSON report')
+    backup_report = json.loads(report_line)
+    result['report'] = backup_report
+    for check in backup_report.get('checks', []):
+        report['checks'].append({'name': 'backup: ' + check['name'],
+                                 'passed': bool(check['passed']), 'detail': check.get('detail')})
+    require(result['exit'] == 0 and backup_report.get('exit') == 0,
+            'backup regression failed: ' + json.dumps(backup_report.get('failures'), ensure_ascii=False)
+            + '\n' + (backup_report.get('fatal_traceback') or '')[-2000:]
+            + '\n' + result['stderr'][-2000:])
+    require(backup_report.get('peak_within_limit'), 'backup peak logical bytes exceeded 3 MiB')
+    report['backup_summary'] = {
+        'kind': backup_report['kind'], 'seed': backup_report['seed'],
+        'limits': backup_report.get('limits'),
+        'peak_limit_bytes': backup_report.get('peak_limit_bytes'),
+        'formal_peak_bytes': backup_report.get('formal_peak_bytes'),
+        'formal_peak_max_bytes': backup_report.get('formal_peak_max_bytes'),
+        'rounds': [{'round': r.get('round'), 'warmup': r.get('warmup'),
+                    'passed': r.get('passed'),
+                    'peak_backup_bytes': r.get('peak_backup_bytes'),
+                    'paused_bytes': r.get('paused_bytes'),
+                    'event_order_ok': r.get('event_order_ok'),
+                    'pulse_queries': r.get('pulse_queries'),
+                    'service_exit': r.get('service_exit'),
+                    'peak_rss_KiB': r.get('peak_rss_KiB'),
+                    'recovery_windows': (r.get('recovery') or {}).get('windows_checked'),
+                    'restored_reopen_windows': (r.get('recovery') or {}).get('reopened_windows')}
+                   for r in backup_report.get('rounds', [])],
+        'kill_boundaries': [{'boundary': k.get('boundary'), 'passed': k.get('passed'),
+                             'rebackup_version': k.get('rebackup_version'),
+                             'readonly_windows': (k.get('readonly_recovery') or {}).get('windows_checked'),
+                             'restore_windows': (k.get('recovery') or {}).get('windows_checked'),
+                             'reopen_windows': (k.get('recovery') or {}).get('reopened_windows')}
+                            for k in backup_report.get('kill_boundaries', [])],
+        'embedded_checks_passed': backup_report.get('embedded', {}).get('all_passed'),
+    }
+
+
 def alarm(*_):
     raise TimeoutError('baseline ten-minute deadline exceeded')
 
@@ -119,19 +183,25 @@ def main():
                 py_compile.compile(str(path), cfile=str(work / f'{i}.pyc'), doraise=True)
             report['build'] = {'compiler': 'stdlib py_compile', 'sources': [str(p.relative_to(ROOT)) for p in sources]}
             run_tests(work, report)
+            run_backup_suite(work, report)
             for i in range(4):
                 report['rounds'].append({'warmup': i == 0, **round_run(work / f'round-{i}', data)})
         report['checks'].extend([
             {'name': 'staged independent writer and two snapshot readers match the flat oracle', 'passed': True},
             {'name': 'three physical compactions per round preserve pinned state and reclaim old generation files', 'passed': True},
+            {'name': 'online backup event ordering, v48/v49 recovery, SIGKILL boundaries and 3 MiB peak', 'passed': True},
         ])
         measured = report['rounds'][1:]
         measurements = [
             {'name': 'throughput', 'unit': 'batches/s',
              'value': statistics.median(r['batches_per_second'] for r in measured)},
             {'name': 'peak_rss', 'unit': 'KiB', 'value': max(r['peak_rss_KiB'] for r in measured)},
+            {'name': 'backup_peak_logical_bytes', 'unit': 'bytes',
+             'value': report['backup_summary']['formal_peak_max_bytes'],
+             'limit_bytes': PEAK_LIMIT_BYTES},
         ]
         require(all(math.isfinite(m['value']) and m['value'] > 0 for m in measurements), measurements)
+        require(measurements[-1]['value'] <= PEAK_LIMIT_BYTES, measurements[-1])
         report['measurements'] = measurements
         report['exit'] = 0
     except BaseException:

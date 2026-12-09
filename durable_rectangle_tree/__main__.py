@@ -78,6 +78,8 @@ def dispatch(index, views, request):
         return index.status() if method == 'status' else index.compact()
     if method == 'apply' and request.keys() == {'cmd', 'expected_version', 'operations'}:
         return index.apply(request['expected_version'], request['operations'])
+    if method == 'backup' and request.keys() == {'cmd', 'dir'}:
+        return index.backup(request['dir'])
     fields = {'cmd', 'view', 'window'} if method == 'intersect' else {'cmd', 'view'}
     if method in ('intersect', 'close_view') and request.keys() == fields:
         token = request['view']
@@ -193,14 +195,21 @@ def main():
     server.add_argument('--dir', required=True)
     server.add_argument('--port', type=int, default=0)
     sub.add_parser('client').add_argument('--port', type=int, required=True)
+    backup = sub.add_parser('backup', help='online backup of a committed version to a new directory')
+    backup.add_argument('--dir', required=True, help='source index directory')
+    backup.add_argument('--dest', required=True, help='new backup directory (must not exist)')
     args = parser.parse_args()
-    if not 0 <= args.port <= 65535:
+    if args.command in ('serve', 'client') and not 0 <= args.port <= 65535:
         parser.error('port outside TCP range')
     try:
         if args.command == 'serve':
             serve(args.dir, args.port)
-        else:
+        elif args.command == 'client':
             client(args.port)
+        else:
+            with Index(args.dir) as index:
+                result = index.backup(args.dest)
+            print(json.dumps({'ok': True, **result}, separators=(',', ':')), flush=True)
     except (IndexErrorBase, OSError, EOFError) as exc:
         print(json.dumps(error(exc)), file=sys.stderr, flush=True)
         return 1

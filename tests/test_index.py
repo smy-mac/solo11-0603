@@ -298,5 +298,107 @@ class IndexTests(unittest.TestCase):
             # Exit 1 is the documented emergency outcome, not a graceful exit.
             service.__exit__(RuntimeError, RuntimeError('expected emergency shutdown'), None)
 
+    def test_backup_embedded_snapshot_restores_and_continues_independently(self):
+        objects = {i: [i * 7, i * 11, i * 7 + 3, i * 11 + 5] for i in range(96)}
+        state = dict(objects)
+        with Index(self.data) as index:
+            for start in range(0, 96, 32):
+                index.apply(start // 32,
+                            [insert(i, objects[i]) for i in range(start, start + 32)])
+            index.apply(3, [delete(0), insert(0, [500, 500, 501, 501]),
+                            delete(5), insert(900, [1, 1, 2, 2])])
+            self.assertEqual(index.status()['version'], 4)
+            dest = self.run_dir / 'backup'
+            result = index.backup(dest)
+            self.assertEqual(result['version'], 4)
+            self.assertEqual(result['objects'], 96)
+            self.assertTrue((dest / 'ROOT').is_file())
+            with self.assertRaises(IndexErrorBase) as exists:
+                index.backup(dest)
+            self.assertEqual(exists.exception.code, 'input')
+            # The source keeps accepting commits while the backup exists.
+            index.apply(4, [insert(901, [9, 9, 10, 10])])
+            self.assertEqual(index.status()['version'], 5)
+        state.pop(0)
+        state[0] = [500, 500, 501, 501]
+        state.pop(5)
+        state[900] = [1, 1, 2, 2]
+        # The finished directory opens with the existing engine and matches v4.
+        with Index(dest) as restored:
+            self.assertEqual(restored.status()['version'], 4)
+            for window in (ALL, [0, 0, 0, 0], [500, 500, 501, 501],
+                           [1, 1, 2, 2], [9, 9, 10, 10], [1000, 1000, 1001, 1001]):
+                self.assertEqual(scan(restored, window)['ids'], oracle(state, window), window)
+            # The restored library commits its own next batch while open.
+            restored.apply(4, [insert(1000, [5000, 5000, 5001, 5001])])
+            self.assertEqual(scan(restored, ALL)['ids'],
+                             oracle({**state, 1000: [5000, 5000, 5001, 5001]}, ALL))
+        # Reopen the restored directory: its own version 5 is durable.
+        with Index(dest) as reopened:
+            self.assertEqual(reopened.status()['version'], 5)
+            self.assertEqual(scan(reopened, [5000, 5000, 5001, 5001])['ids'], [1000])
+        # The source's own trajectory is untouched by the restored copy's commit.
+        with Index(self.data) as source:
+            self.assertEqual(source.status()['version'], 5)
+            source_state = {**state, 901: [9, 9, 10, 10]}
+            self.assertEqual(scan(source, ALL)['ids'], oracle(source_state, ALL))
+            self.assertEqual(scan(source, [5000, 5000, 5001, 5001])['ids'], [])
+
+    def test_backup_io_error_preserves_source_and_allows_retry(self):
+        with Index(self.data) as index:
+            index.apply(0, [insert(i, [i, i, i + 1, i + 1]) for i in range(32)])
+            index.apply(1, [insert(i, [i, i, i + 1, i + 1]) for i in range(32, 40)])
+            index.apply(2, [delete(0), insert(40, [9, 9, 10, 10])])
+            before = digest(self.data)
+            dest = self.run_dir / 'backup-io'
+            prepare = Disk.prepare
+            fault_armed = {'yes': True}
+
+            def flaky_prepare(disk, *args):
+                if fault_armed['yes']:
+                    fault_armed['yes'] = False
+                    prepare(disk, *args)
+                    raise OSError('simulated backup write failure')
+                return prepare(disk, *args)
+
+            with patch.object(Disk, 'prepare', flaky_prepare):
+                with self.assertRaisesRegex(OSError, 'simulated backup write failure'):
+                    index.backup(dest)
+            self.assertFalse(dest.exists())
+            self.assertEqual(digest(self.data), before)
+            self.assertEqual(scan(index, ALL)['ids'], sorted([*range(1, 40), 40]))
+            result = index.backup(dest)
+            self.assertEqual(result['version'], 3)
+            with Index(dest) as restored:
+                self.assertEqual(restored.status()['version'], 3)
+                self.assertEqual(scan(restored, ALL)['ids'], sorted([*range(1, 40), 40]))
+
+    def test_backup_loopback_command_reports_logical_version(self):
+        with Service(self.run_dir / 'backup-server', self.data) as service:
+            port = service.ready()
+            with connect(port) as sock:
+                for start in range(0, 64, 32):
+                    rpc(sock, 'apply', expected_version=start // 32,
+                        operations=[insert(i, [i, i, i + 1, i + 1])
+                                    for i in range(start, start + 32)])
+                rpc(sock, 'apply', expected_version=2,
+                    operations=[delete(3), insert(64, [70, 70, 71, 71])])
+                dest = self.run_dir / 'wire-backup'
+                response = rpc(sock, 'backup', dir=str(dest))
+                self.assertTrue(response['ok'])
+                self.assertEqual(response['version'], 3)
+                self.assertEqual(response['dir'], str(dest))
+                send(sock, {'cmd': 'backup', 'dir': str(dest)})
+                rejected = receive(sock)
+                self.assertFalse(rejected['ok'])
+                self.assertEqual(rejected['error'], 'input')
+        state = {i: [i, i, i + 1, i + 1] for i in range(64)}
+        del state[3]
+        state[64] = [70, 70, 71, 71]
+        with Index(dest) as restored:
+            self.assertEqual(restored.status()['version'], 3)
+            self.assertEqual(scan(restored, ALL)['ids'], oracle(state, ALL))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
